@@ -479,6 +479,11 @@ impl<D: NvmlDevice> Source for FullSource<D> {
     fn reset(&mut self) -> anyhow::Result<()> {
         self.energy_counter.reset();
         self.last_poll_timestamp = None;
+        if let Some(previous_sample) = self.previous_gpm_sample.take() {
+            // SAFETY: previous_sample not used after this
+            unsafe { self.device.inner.drop_gpm_sample(previous_sample) };
+        };
+
         Ok(())
     }
 }
