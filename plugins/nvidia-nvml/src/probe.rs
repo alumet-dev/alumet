@@ -144,6 +144,23 @@ impl<D: NvmlDevice> FullSource<D> {
     }
 }
 
+/// Turns an NVML error returned while polling into a [`PollError`].
+///
+/// Transient errors let the source poll again on the next tick, instead of
+/// stopping it for good. The other errors, such as a lost GPU, stop the source.
+fn poll_error(error: NvmlError) -> PollError {
+    match error {
+        NvmlError::Timeout
+        | NvmlError::Unknown
+        | NvmlError::IrqIssue
+        | NvmlError::InUse
+        | NvmlError::InsufficientPower
+        | NvmlError::InsufficientMemory
+        | NvmlError::NoData => PollError::CanRetry(error.into()),
+        _ => PollError::Fatal(error.into()),
+    }
+}
+
 impl<D: NvmlDevice> Source for FullSource<D> {
     fn poll(&mut self, measurements: &mut MeasurementAccumulator, timestamp: Timestamp) -> Result<(), PollError> {
         let features = &self.device.features;
@@ -157,7 +174,7 @@ impl<D: NvmlDevice> Source for FullSource<D> {
             // the difference in milliJoules
             let diff = self
                 .energy_counter
-                .update(device.total_energy_consumption()?)
+                .update(device.total_energy_consumption().map_err(poll_error)?)
                 .difference();
             if let Some(milli_joules) = diff {
                 // the difference is 0 when the registry hasn't been updated yet
@@ -186,7 +203,7 @@ impl<D: NvmlDevice> Source for FullSource<D> {
                 self.metrics.instant_power,
                 self.resource.clone(),
                 consumer.clone(),
-                device.power_usage()? as u64,
+                device.power_usage().map_err(poll_error)? as u64,
             ))
         }
 
@@ -197,13 +214,13 @@ impl<D: NvmlDevice> Source for FullSource<D> {
                 self.metrics.temperature_gpu,
                 self.resource.clone(),
                 consumer.clone(),
-                device.temperature(TemperatureSensor::Gpu)? as u64,
+                device.temperature(TemperatureSensor::Gpu).map_err(poll_error)? as u64,
             ));
         }
 
         // Get the current utilization rates memory for this device major subsystems in percentage
         if features.major_utilization {
-            let u = device.utilization_rates()?;
+            let u = device.utilization_rates().map_err(poll_error)?;
             measurements.push(MeasurementPoint::new(
                 timestamp,
                 self.metrics.major_utilization_gpu,
@@ -222,7 +239,7 @@ impl<D: NvmlDevice> Source for FullSource<D> {
 
         // Get the current memory information for this device in Bytes
         if features.memory_info {
-            let device_memory_info = device.memory_info()?;
+            let device_memory_info = device.memory_info().map_err(poll_error)?;
             measurements.push(
                 MeasurementPoint::new(
                     timestamp,
@@ -269,7 +286,7 @@ impl<D: NvmlDevice> Source for FullSource<D> {
 
         // Get the current utilization and sampling size in μs for the decoder
         if features.decoder_utilization {
-            let u = device.decoder_utilization()?;
+            let u = device.decoder_utilization().map_err(poll_error)?;
             measurements.push(MeasurementPoint::new(
                 timestamp,
                 self.metrics.decoder_utilization,
@@ -288,7 +305,7 @@ impl<D: NvmlDevice> Source for FullSource<D> {
 
         // Get the current utilization and sampling size in μs for the encoder
         if features.encoder_utilization {
-            let u = device.encoder_utilization()?;
+            let u = device.encoder_utilization().map_err(poll_error)?;
             measurements.push(MeasurementPoint::new(
                 timestamp,
                 self.metrics.encoder_utilization,
@@ -306,8 +323,8 @@ impl<D: NvmlDevice> Source for FullSource<D> {
         }
 
         let n_compute_processes = match features.running_compute_processes {
-            AvailableVersion::Latest => Some(device.running_compute_processes_count()?),
-            AvailableVersion::V2 => Some(device.running_compute_processes_count_v2()?),
+            AvailableVersion::Latest => Some(device.running_compute_processes_count().map_err(poll_error)?),
+            AvailableVersion::V2 => Some(device.running_compute_processes_count_v2().map_err(poll_error)?),
             AvailableVersion::None => None,
         };
         if let Some(n) = n_compute_processes {
@@ -321,8 +338,8 @@ impl<D: NvmlDevice> Source for FullSource<D> {
         }
 
         let n_graphic_processes = match features.running_graphics_processes {
-            AvailableVersion::Latest => Some(device.running_graphics_processes_count()?),
-            AvailableVersion::V2 => Some(device.running_graphics_processes_count_v2()?),
+            AvailableVersion::Latest => Some(device.running_graphics_processes_count().map_err(poll_error)?),
+            AvailableVersion::V2 => Some(device.running_graphics_processes_count_v2().map_err(poll_error)?),
             AvailableVersion::None => None,
         };
         if let Some(n) = n_graphic_processes {
@@ -338,13 +355,13 @@ impl<D: NvmlDevice> Source for FullSource<D> {
         if features.used_gpu_memory {
             // fetching correct version for compute processes and graphics processes
             let running_compute_processes = match features.running_compute_processes {
-                AvailableVersion::Latest => Some(device.running_compute_processes()?),
-                AvailableVersion::V2 => Some(device.running_compute_processes_v2()?),
+                AvailableVersion::Latest => Some(device.running_compute_processes().map_err(poll_error)?),
+                AvailableVersion::V2 => Some(device.running_compute_processes_v2().map_err(poll_error)?),
                 AvailableVersion::None => None,
             };
             let running_graphics_processes = match features.running_graphics_processes {
-                AvailableVersion::Latest => Some(device.running_graphics_processes()?),
-                AvailableVersion::V2 => Some(device.running_graphics_processes_v2()?),
+                AvailableVersion::Latest => Some(device.running_graphics_processes().map_err(poll_error)?),
+                AvailableVersion::V2 => Some(device.running_graphics_processes_v2().map_err(poll_error)?),
                 AvailableVersion::None => None,
             };
 
@@ -417,7 +434,7 @@ impl<D: NvmlDevice> Source for FullSource<D> {
                         self.metrics.clock_info,
                         self.resource.clone(),
                         consumer.clone(),
-                        (device.clock_info(clock_type)? * 1_000_000) as u64,
+                        (device.clock_info(clock_type).map_err(poll_error)? * 1_000_000) as u64,
                     )
                     .with_attr("clock_type", clock_type_to_str(clock_type)?),
                 );
@@ -431,7 +448,7 @@ impl<D: NvmlDevice> Source for FullSource<D> {
                 self.metrics.power_limit,
                 self.resource.clone(),
                 consumer.clone(),
-                device.power_management_limit()? as u64,
+                device.power_management_limit().map_err(poll_error)? as u64,
             ));
         }
 
@@ -443,7 +460,9 @@ impl<D: NvmlDevice> Source for FullSource<D> {
             // creating a new sample
             let new_sample = device.create_gpm_sample();
             // Computing metrics between previous and current sample. This will not drop the samples
-            let gpm_metrics = device.gpm_metrics_get(previous_sample, new_sample, self.gpm_keys.as_slice())?;
+            let gpm_metrics = device
+                .gpm_metrics_get(previous_sample, new_sample, self.gpm_keys.as_slice())
+                .map_err(poll_error)?;
             for gpm_metric in gpm_metrics {
                 let Ok(gpm_metric_result) = gpm_metric else { continue };
                 let gpm_id = gpm_metric_result.clone().metric_id;
@@ -512,7 +531,7 @@ impl<D: NvmlDevice> Source for MinimalSource<D> {
 
         // no consumer, we just monitor the device here
         let consumer = ResourceConsumer::LocalMachine;
-        let power = device.power_usage()?;
+        let power = device.power_usage().map_err(poll_error)?;
         measurements.push(MeasurementPoint::new(
             timestamp,
             self.metrics.instant_power,
@@ -564,5 +583,47 @@ impl PowerMeasure {
         let time_elapsed = self.t.duration_since(previous.t)?.as_secs_f64();
         let energy_consumed = ((self.power + previous.power) as f64) * 0.5 * time_elapsed;
         Ok(energy_consumed)
+    }
+}
+
+#[cfg(test)]
+mod poll_error_tests {
+    use super::*;
+
+    #[test]
+    fn transient_errors_can_be_retried() {
+        for error in [
+            NvmlError::Timeout,
+            NvmlError::Unknown,
+            NvmlError::IrqIssue,
+            NvmlError::InUse,
+            NvmlError::InsufficientPower,
+            NvmlError::InsufficientMemory,
+            NvmlError::NoData,
+        ] {
+            let name = format!("{error:?}");
+            assert!(
+                matches!(poll_error(error), PollError::CanRetry(_)),
+                "{name} should be retried"
+            );
+        }
+    }
+
+    #[test]
+    fn other_errors_stop_the_source() {
+        for error in [
+            NvmlError::GpuLost,
+            NvmlError::ResetRequired,
+            NvmlError::Uninitialized,
+            NvmlError::DriverNotLoaded,
+            NvmlError::NotSupported,
+            NvmlError::NoPermission,
+        ] {
+            let name = format!("{error:?}");
+            assert!(
+                matches!(poll_error(error), PollError::Fatal(_)),
+                "{name} should stop the source"
+            );
+        }
     }
 }
