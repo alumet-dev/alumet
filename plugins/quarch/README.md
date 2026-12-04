@@ -143,7 +143,7 @@ qis_port = 9780
 
 Copyright 2025 Marie-Line DA COSTA BENTO.
 
-Alumet project is licensed under the European Union Public Licence (EUPL). See the [LICENSE](https://github.com/alumet-dev/alumet/blob/main/LICENSE) file for more details.
+Alumet project is licensed under the European Union Public Licence (EUPL). See the [LICENSE](../../LICENSE) file for more details.
 
 ## More information
 

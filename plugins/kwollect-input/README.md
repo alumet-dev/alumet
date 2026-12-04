@@ -80,7 +80,7 @@ Here’s an excerpt from the logs showing that the API is called successfully:
 
 Copyright 2025 Marie-Line DA COSTA BENTO.
 
-Alumet project is licensed under the European Union Public Licence (EUPL). See the [LICENSE](https://github.com/alumet-dev/alumet/blob/main/LICENSE) file for more details.
+Alumet project is licensed under the European Union Public Licence (EUPL). See the [LICENSE](../../LICENSE) file for more details.
 
 ## More Information
 

@@ -5,7 +5,7 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 1
       - name: Spell check everything
@@ -22,3 +22,14 @@ jobs:
           globs: |
             *.md
             **/*.md
+      - name: Custom check non-local links for local files
+        run: |
+          BAD_LINKS=$(find . -type f -name "*.md" -exec grep -noPH "https:\/\/github\.com\/alumet-dev\/alumet\/(blob|tree)\/[\.\w\/_-]*" \
+          {} \; | awk '{split($0, a, ":"); sub("./","",a[1]); printf "%s %s %s:%s\n", a[1], a[2], a[3], a[4]}')
+
+          while read file line url; do
+            [ -z "$file" ] && continue;
+            echo "::error file=$file,line=$line::Use relative path instead of this: $url"
+          done <<< "$BAD_LINKS"
+
+          [ -n "$BAD_LINKS" ] && exit 1 || exit 0
