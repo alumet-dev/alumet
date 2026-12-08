@@ -5,7 +5,7 @@ The `slurm` plugin gathers measurements about Slurm jobs.
 ## Requirements
 
 - A node with Slurm installed and running.
-- The Slurm plugin relies on cgroups for its operation. Knowing that, your slurm cluster should have the cgroups enabled. Here is the [official documentation](https://slurm.schedmd.com/cgroups.html) about how to setup this.
+- The Slurm plugin relies on cgroups for its operation. Knowing that, your slurm cluster should have the cgroups enabled. Refer to the [Slurm documentation](https://slurm.schedmd.com/cgroups.html).
 
 ## Metrics
 
@@ -34,9 +34,35 @@ Here are the metrics collected by the plugin's sources.
 
 ### Attributes
 
+#### Slurm metadata
+
 The measurements produced by the `slurm` plugin have the following attributes:
-- `job_id`: id of the Slurm job, for example `10707`.
-- `job_step`: id of the Slurm job, for example `2` (the full job id with its step is `10707.2` and the `job_step` attribute contains only the step number `2`).
+- `job_id` or `job_sluid`: id of the Slurm job, as an old-fashioned job id (like `10707`) or new SLUID (for example `sABC0F6`).
+- `job_step`: step identifier (only present for job steps)
+- `job_substep`: substep identifier (only present for job substeps)
+- `job_task`: task identifier (only present for job tasks)
+
+Note that `job_step`, `job_substep` and `job_task` only contain the name related to their scope. For instance, step `4` of job `123` has an attribute `job_step = "4"`, not `"123.4"`. See also [§Levels of Detail](#levels-of-detail).
+
+##### Why is there `job_id` and `job_sluid`? Which one will I get?
+
+Since version 26.05, Slurm identifies the jobs with a new identifier, the SLUID. In these more recent versions, the cgroups created for the jobs, which this plugin relies on, only provide the SLUID by default. In that case, you will get the `job_sluid` attribute. It is possible to [configure Slurm to behave like the previous versions](https://slurm.schedmd.com/cgroup.conf.html). In that case, you will get the `job_id` attribute.
+
+The following table summarizes the situation:
+
+|Slurm version|Slurm cgroup config|Job attribute reported by Alumet|
+|-------------|------------|-------------|
+|>= 26.05     | default    |`job_sluid`         |
+|>= 26.05     | `CgroupJobIdPaths=yes`|`job_id` |
+|< 26.05      | default    | `job_id`           |
+
+The Alumet Slurm plugin automatically detects in which situation you are.
+
+##### Is ParaStation Slurm (psslurm) supported?
+
+Yes, psslurm is supported. Set `job_cgroup_regex = "psslurm"` in the plugin's configuration to get the proper atributes. See [§Configuration](#configuration).
+
+#### Kind of CPU measurements
 
 The **cpu** measurements have an additional attribute `kind`, which can be one of:
 - `total`: time spent in kernel and user mode
@@ -104,14 +130,15 @@ jobs_event_level = "job"
 add_source_in_pause_state = false
 
 # Regex to apply to cgroup paths to extract job metadata.
-# 
+#
 # Default (if absent): "slurm_auto".
 # Possible values:
 # - slurm_auto: uses Slurm cgroup paths, detects whether cgroup v1 or v2 is present
 # - slurm_cgroup_v1: Slurm on cgroup v1
 # - slurm_cgroup_v2: Slurm on cgroup v2
 # - psslurm: adapts to ParaStation's psslurm daemon
-#job_cgroup_regex = "psslurm"   
+#
+# job_cgroup_regex = "psslurm"
 ```
 
 ## Levels of Detail
