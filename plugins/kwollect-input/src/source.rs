@@ -10,6 +10,7 @@ use alumet::{
     resources::{Resource, ResourceConsumer},
 };
 use chrono::DateTime;
+use jiff::Timestamp as JiffTimestamp;
 use std::borrow::Cow::{Borrowed, Owned};
 use std::time::SystemTime;
 
@@ -54,8 +55,8 @@ impl Source for KwollectSource {
                 WrappedMeasurementValue::U64(v) => v as f64,
             };
 
-            let datetime = parse_timestamp(&measure.timestamp)?;
-            let system: SystemTime = datetime.into();
+            let datetime = parse_timestamp_jiff(&measure.timestamp)?;
+            let system: SystemTime = datetime.try_into()?;
             let timestamp = Timestamp::from(system);
 
             let measurement_point = MeasurementPoint::new(timestamp, metric_id, resource, consumer, value)
@@ -104,10 +105,10 @@ impl Source for KwollectSource {
 /// use chrono::{DateTime, FixedOffset};
 ///
 /// let timestamp = "2025-09-04T12:34:56.123456789+02:00";
-/// let parsed: DateTime<FixedOffset> = parse_timestamp(timestamp).unwrap();
+/// let parsed: DateTime<FixedOffset> = parse_timestamp_chrono(timestamp).unwrap();
 /// println!("Parsed: {}", parsed);
 /// ```
-pub fn parse_timestamp(timestamp: &str) -> anyhow::Result<DateTime<FixedOffset>> {
+pub fn parse_timestamp_chrono(timestamp: &str) -> anyhow::Result<DateTime<FixedOffset>> {
     let formats = [
         "%Y-%m-%dT%H:%M:%S%.9f%:z", // Nanoseconds
         "%Y-%m-%dT%H:%M:%S%.6f%:z", // Microseconds
@@ -120,35 +121,102 @@ pub fn parse_timestamp(timestamp: &str) -> anyhow::Result<DateTime<FixedOffset>>
         .ok_or_else(|| anyhow::anyhow!("Failed to parse timestamp '{}': invalid format", timestamp))
 }
 
+pub fn parse_timestamp_jiff(timestamp: &str) -> anyhow::Result<JiffTimestamp> {
+    let ts: JiffTimestamp = timestamp.parse()?;
+    return Ok(ts);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_timestamp() {
+    fn test_parse_timestamp_chrono() {
         // Test nanoseconds
         let timestamp_ns = "2025-09-04T12:34:56.123456789+02:00";
-        let parsed_ns = parse_timestamp(timestamp_ns).unwrap();
+        let parsed_ns = parse_timestamp_chrono(timestamp_ns).unwrap();
         assert_eq!(parsed_ns.to_string(), "2025-09-04 12:34:56.123456789 +02:00");
 
         // Test microseconds
         let timestamp_us = "2025-09-04T12:34:56.123456+02:00";
-        let parsed_us = parse_timestamp(timestamp_us).unwrap();
+        let parsed_us = parse_timestamp_chrono(timestamp_us).unwrap();
         assert_eq!(parsed_us.to_string(), "2025-09-04 12:34:56.123456 +02:00");
 
         // Test milliseconds
         let timestamp_ms = "2025-09-04T12:34:56.123+02:00";
-        let parsed_ms = parse_timestamp(timestamp_ms).unwrap();
+        let parsed_ms = parse_timestamp_chrono(timestamp_ms).unwrap();
         assert_eq!(parsed_ms.to_string(), "2025-09-04 12:34:56.123 +02:00");
 
         // Test no fractions
         let timestamp_no_fraction = "2025-09-04T12:34:56+02:00";
-        let parsed_no_fraction = parse_timestamp(timestamp_no_fraction).unwrap();
+        let parsed_no_fraction = parse_timestamp_chrono(timestamp_no_fraction).unwrap();
         assert_eq!(parsed_no_fraction.to_string(), "2025-09-04 12:34:56 +02:00");
 
         // Test invalid format
         let timestamp_invalid = "2025-09-04 12:34:56";
-        let result = parse_timestamp(timestamp_invalid);
+        let result = parse_timestamp_chrono(timestamp_invalid);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_timestamp_jiff() {
+        // Test nanoseconds
+        let timestamp_ns = "2025-09-04T12:34:56.123456789+02:00";
+
+        // What we want is the same Timestamp not necessary the same string
+
+        let parsed_ns_chrono = parse_timestamp_chrono(timestamp_ns).unwrap();
+        let system_ns_chrono: SystemTime = parsed_ns_chrono.into();
+        let timestamp_ns_chrono = Timestamp::from(system_ns_chrono);
+
+        let parsed_ns_jiff = parse_timestamp_jiff(timestamp_ns).unwrap();
+        let system_ns_jiff: SystemTime = parsed_ns_jiff.try_into().unwrap();
+        let timestamp_ns_jiff = Timestamp::from(system_ns_jiff);
+
+        assert_eq!(timestamp_ns_chrono, timestamp_ns_jiff);
+
+        // Test microseconds
+        let timestamp_us = "2025-09-04T12:34:56.123456+02:00";
+
+        let parsed_us_chrono = parse_timestamp_chrono(timestamp_us).unwrap();
+        let system_us_chrono: SystemTime = parsed_us_chrono.into();
+        let timestamp_us_chrono = Timestamp::from(system_us_chrono);
+
+        let parsed_us_jiff = parse_timestamp_jiff(timestamp_us).unwrap();
+        let system_us_jiff: SystemTime = parsed_us_jiff.try_into().unwrap();
+        let timestamp_us_jiff = Timestamp::from(system_us_jiff);
+
+        assert_eq!(timestamp_us_chrono, timestamp_us_jiff);
+
+        // Test milliseconds
+        let timestamp_ms = "2025-09-04T12:34:56.123+02:00";
+
+        let parsed_ms_chrono = parse_timestamp_chrono(timestamp_ms).unwrap();
+        let system_ms_chrono: SystemTime = parsed_ms_chrono.into();
+        let timestamp_ms_chrono = Timestamp::from(system_ms_chrono);
+
+        let parsed_ms_jiff = parse_timestamp_jiff(timestamp_ms).unwrap();
+        let system_ms_jiff: SystemTime = parsed_ms_jiff.try_into().unwrap();
+        let timestamp_ms_jiff = Timestamp::from(system_ms_jiff);
+
+        assert_eq!(timestamp_ms_chrono, timestamp_ms_jiff);
+
+        // Test no fractions
+        let timestamp_no_fraction = "2025-09-04T12:34:56+02:00";
+
+        let parsed_no_fraction_chrono = parse_timestamp_chrono(timestamp_no_fraction).unwrap();
+        let system_no_fraction_chrono: SystemTime = parsed_no_fraction_chrono.into();
+        let timestamp_no_fraction_chrono = Timestamp::from(system_no_fraction_chrono);
+
+        let parsed_no_fraction_jiff = parse_timestamp_jiff(timestamp_no_fraction).unwrap();
+        let system_no_fraction_jiff: SystemTime = parsed_no_fraction_jiff.try_into().unwrap();
+        let timestamp_no_fraction_jiff = Timestamp::from(system_no_fraction_jiff);
+
+        assert_eq!(timestamp_no_fraction_chrono, timestamp_no_fraction_jiff);
+
+        // Test invalid format
+        let timestamp_invalid = "2025-09-04 12:34:56";
+        let result = parse_timestamp_jiff(timestamp_invalid);
         assert!(result.is_err());
     }
 }
