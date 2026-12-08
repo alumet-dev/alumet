@@ -1,13 +1,19 @@
+use std::fmt::Display;
+
 use alumet::measurement::AttributeValue;
 use const_format::formatcp;
 use util_cgroups::Cgroup;
 use util_cgroups_plugins::job_annotation_transform::JobTagger;
 use util_cgroups_plugins::regex::RegexAttributesExtrator;
 
+use crate::config::JobMonitoringLevel;
+
 const SLURM_TASK: &str = "task_(?<task_id>[^/]+)";
 const SLURM_SUBSTEP: &str = "(?<substep_id>[^/]+)";
 const SLURM_STEP: &str = "step_(?<step_id>[^/]+)";
-const SLURM_JOB: &str = "job_(?<job_id__u64>[0-9]+)"; // TODO support the new SLUID as an alternative to the job id
+const SLURM_JOB: &str = formatcp!("({SLURM_JOB_ID}|{SLURM_SLUID})");
+const SLURM_JOB_ID: &str = "job_(?<job_id__u64>[0-9]+)";
+const SLURM_SLUID: &str = "(?<job_sluid>s[0-9A-Z]+)";
 pub const JOB_REGEX_SLURM1: &str = formatcp!("/slurm/uid_(?<user_id__u64>[0-9]+)/{SLURM_JOB}");
 pub const JOB_REGEX_SLURM2: &str =
     formatcp!("/slurmstepd.scope/{SLURM_JOB}(/{SLURM_STEP}(/{SLURM_SUBSTEP}(/{SLURM_TASK})?)?)?");
@@ -59,84 +65,118 @@ impl JobTagger for SlurmJobTagger {
     }
 }
 
-pub fn find_jobid_in_attrs(attrs: &[(String, AttributeValue)]) -> Option<u64> {
-    attrs.iter().find(|(k, _)| k == "job_id").map(|(_, v)| match v {
-        AttributeValue::U64(id) => *id,
-        _ => unreachable!("job_id should be a u64, is the regex correct?"),
-    })
+pub fn extract_attr_string(key: &str, value: &AttributeValue) -> String {
+    match value {
+        AttributeValue::String(value) => value.clone(),
+        _ => unreachable!("key {key} not found"),
+    }
 }
 
-pub fn find_key_in_attrs(key: &str, attrs: &[(String, AttributeValue)]) -> Option<String> {
-    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| match v {
-        AttributeValue::String(value) => value.clone(),
-        _ => unreachable!("key: {} not found", key),
-    })
+#[derive(Debug, PartialEq, Eq, Hash, Clone)]
+pub enum JobIdentifier {
+    /// Old-fashioned numerical job id.
+    JobId(u64),
+    /// New SLUID (Slurm 26.05+).
+    Sluid(String),
+}
+
+impl Display for JobIdentifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JobIdentifier::JobId(n) => n.fmt(f),
+            JobIdentifier::Sluid(s) => s.fmt(f),
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct JobAttrs {
+    pub job_ident: Option<JobIdentifier>,
+    pub step_id: Option<String>,
+    pub substep_id: Option<String>,
+    pub task_id: Option<String>,
+}
+
+impl JobAttrs {
+    pub fn from(attrs: &[(String, AttributeValue)]) -> Self {
+        let mut res = Self::default();
+        for (k, v) in attrs {
+            match k.as_str() {
+                "job_id" => match v {
+                    AttributeValue::U64(id) => res.job_ident = Some(JobIdentifier::JobId(*id)),
+                    _ => unreachable!("job_id should be a u64, is the regex correct?"),
+                },
+                "job_sluid" => res.job_ident = Some(JobIdentifier::Sluid(extract_attr_string("job_sluid", v))),
+                "step_id" => res.step_id = Some(extract_attr_string("step_id", v)),
+                "substep_id" => res.substep_id = Some(extract_attr_string("substep_id", v)),
+                "task_id" => res.task_id = Some(extract_attr_string("task_id", v)),
+                _ => (),
+            }
+        }
+        res
+    }
+
+    pub fn job_level(&self) -> Option<JobMonitoringLevel> {
+        if self.job_ident.is_none() {
+            return None;
+        }
+
+        let lvl = if self.task_id.is_some() {
+            JobMonitoringLevel::Task
+        } else if self.substep_id.is_some() {
+            JobMonitoringLevel::SubStep
+        } else if self.step_id.is_some() {
+            JobMonitoringLevel::Step
+        } else {
+            JobMonitoringLevel::Job
+        };
+        Some(lvl)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use crate::attr::*;
+    use crate::{
+        attr::{
+            JOB_REGEX_PSSLURM, JOB_REGEX_SLURM1, JOB_REGEX_SLURM2, JobAttrs, JobCgroupRegexExtractorStrategy,
+            JobIdentifier, SlurmJobTagger,
+        },
+        config::JobMonitoringLevel,
+    };
     use alumet::measurement::AttributeValue;
-    use util_cgroups::{CgroupHierarchy, CgroupVersion};
+    use util_cgroups::{Cgroup, CgroupHierarchy, CgroupVersion};
+    use util_cgroups_plugins::{job_annotation_transform::JobTagger, regex::RegexAttributesExtrator};
 
     #[test]
-    fn test_find_jobid_in_attrs() {
-        let attrs: Vec<(String, AttributeValue)> = vec![
-            ("job_id".to_string(), AttributeValue::U64(19)),
-            ("Saphira".to_string(), AttributeValue::String("Eragon".to_string())),
-        ];
-        assert_eq!(find_jobid_in_attrs(&attrs), Some(19));
-    }
-
-    #[test]
-    fn test_find_jobid_in_attrs_not_existing() {
+    fn job_attrs_no_job() {
         let attrs: Vec<(String, AttributeValue)> = vec![
             ("not_job_id".to_string(), AttributeValue::U64(15)),
             ("Glaedr".to_string(), AttributeValue::String("Oromis".to_string())),
         ];
-        assert_eq!(find_jobid_in_attrs(&attrs), None);
+        assert_eq!(JobAttrs::from(&attrs), JobAttrs::default());
     }
 
     #[test]
-    fn test_find_jobid_in_empty_vec() {
-        let attrs: Vec<(String, AttributeValue)> = vec![];
-        assert_eq!(find_jobid_in_attrs(&attrs), None);
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_find_jobid_in_attrs_not_u64() {
+    fn job_attrs_old_job_id() {
         let attrs: Vec<(String, AttributeValue)> = vec![
-            ("job_id".to_string(), AttributeValue::String("19".to_string())),
+            ("job_id".to_string(), AttributeValue::U64(19)),
             ("Saphira".to_string(), AttributeValue::String("Eragon".to_string())),
         ];
-        find_jobid_in_attrs(&attrs);
+        assert_eq!(JobAttrs::from(&attrs).job_ident, Some(JobIdentifier::JobId(19)));
     }
 
     #[test]
-    fn test_find_jobstep_in_attrs() {
+    fn job_attrs_sluid() {
         let attrs: Vec<(String, AttributeValue)> = vec![
-            ("job_step".to_string(), AttributeValue::String("1910".to_string())),
+            ("job_sluid".to_string(), AttributeValue::String(String::from("s01AB"))),
             ("Saphira".to_string(), AttributeValue::String("Eragon".to_string())),
         ];
-        assert_eq!(find_key_in_attrs("Saphira", &attrs), Some("Eragon".to_string()));
-    }
-
-    #[test]
-    fn test_find_job_step_in_attrs_not_existing() {
-        let attrs: Vec<(String, AttributeValue)> = vec![
-            ("not_job_step".to_string(), AttributeValue::String("1512".to_string())),
-            ("Glaedr".to_string(), AttributeValue::String("Oromis".to_string())),
-        ];
-        assert_eq!(find_key_in_attrs("Gustave Eiffel", &attrs), None);
-    }
-
-    #[test]
-    fn test_find_job_step_in_empty_vec() {
-        let attrs: Vec<(String, AttributeValue)> = vec![];
-        assert_eq!(find_key_in_attrs("Eugène Delacroix", &attrs), None);
+        assert_eq!(
+            JobAttrs::from(&attrs).job_ident,
+            Some(JobIdentifier::Sluid(String::from("s01AB")))
+        );
     }
 
     #[test]
@@ -193,6 +233,42 @@ mod tests {
     }
 
     #[test]
+    fn tagger_slurm_cgroupv2_sluid() {
+        let h = CgroupHierarchy::manually_unchecked(
+            PathBuf::from("/sys/fs/cgroup"),
+            CgroupVersion::V2,
+            vec![String::from("cpuset")],
+        );
+
+        let job_cgroup = Cgroup::from_cgroup_path(&h, "/slurmstepd.scope/sABC0F6".to_string());
+        let mut tagger = SlurmJobTagger::new(JobCgroupRegexExtractorStrategy::Fixed(
+            RegexAttributesExtrator::new(JOB_REGEX_SLURM2).unwrap(),
+        ));
+        assert_eq!(
+            tagger.attributes_for_cgroup(&job_cgroup),
+            vec![("job_sluid".to_string(), AttributeValue::String(String::from("sABC0F6")))]
+        );
+
+        let task_cgroup =
+            Cgroup::from_cgroup_path(&h, "/slurmstepd.scope/sABC0F6/step_0/mysubthing/task_0".to_string());
+        let mut tagger = SlurmJobTagger::new(JobCgroupRegexExtractorStrategy::Fixed(
+            RegexAttributesExtrator::new(JOB_REGEX_SLURM2).unwrap(),
+        ));
+        assert_eq!(
+            tagger.attributes_for_cgroup(&task_cgroup),
+            vec![
+                ("job_sluid".to_string(), AttributeValue::String(String::from("sABC0F6"))),
+                ("step_id".to_string(), AttributeValue::String(String::from("0"))),
+                (
+                    "substep_id".to_string(),
+                    AttributeValue::String(String::from("mysubthing"))
+                ),
+                ("task_id".to_string(), AttributeValue::String(String::from("0"))),
+            ]
+        );
+    }
+
+    #[test]
     fn tagger_psslurm_cgroupv2() {
         let h = CgroupHierarchy::manually_unchecked(
             PathBuf::from("/sys/fs/cgroup"),
@@ -237,5 +313,64 @@ mod tests {
                 ("task_id".to_string(), AttributeValue::String("tasks".to_string())),
             ]
         );
+    }
+
+    #[test]
+    fn job_level_from_attrs() {
+        let attrs = JobAttrs {
+            job_ident: None,
+            step_id: None,
+            substep_id: None,
+            task_id: None,
+        };
+        assert_eq!(attrs.job_level(), None);
+
+        let attrs = JobAttrs {
+            job_ident: Some(JobIdentifier::JobId(123)),
+            step_id: None,
+            substep_id: None,
+            task_id: None,
+        };
+        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Job));
+
+        let attrs = JobAttrs {
+            job_ident: Some(JobIdentifier::Sluid(String::from("sABCD999"))),
+            step_id: None,
+            substep_id: None,
+            task_id: None,
+        };
+        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Job));
+
+        let attrs = JobAttrs {
+            job_ident: Some(JobIdentifier::JobId(1)),
+            step_id: Some(String::from("2")),
+            substep_id: None,
+            task_id: None,
+        };
+        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Step));
+
+        let attrs = JobAttrs {
+            job_ident: Some(JobIdentifier::JobId(1)),
+            step_id: Some(String::from("2")),
+            substep_id: Some(String::from("3")),
+            task_id: None,
+        };
+        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::SubStep));
+
+        let attrs = JobAttrs {
+            job_ident: Some(JobIdentifier::JobId(1)),
+            step_id: Some(String::from("2")),
+            substep_id: Some(String::from("3")),
+            task_id: Some(String::from("4")),
+        };
+        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Task));
+
+        let attrs = JobAttrs {
+            job_ident: Some(JobIdentifier::JobId(1)),
+            step_id: None,
+            substep_id: None,
+            task_id: Some(String::from("tasks")),
+        };
+        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Task));
     }
 }
