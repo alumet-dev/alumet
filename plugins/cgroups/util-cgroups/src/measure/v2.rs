@@ -191,7 +191,7 @@ mod common {
                         // the file does not exist, ignore
                         log::warn!(
                             "{} does not exist, some metrics will not be available",
-                            cpu_stat_file.display()
+                            io_pressure_file.display()
                         );
                         Ok(None)
                     }
