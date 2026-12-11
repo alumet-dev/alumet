@@ -15,7 +15,7 @@ use alumet::{
     units::{PrefixedUnit, Unit, UnitPrefix},
 };
 use anyhow::Context;
-use chrono::{DateTime, FixedOffset, Utc};
+use jiff::ZonedDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::{Duration, SystemTime};
@@ -23,7 +23,6 @@ use std::{
     str::FromStr,
     sync::{Arc, Mutex},
 };
-use time::OffsetDateTime;
 
 mod kwollect;
 mod source;
@@ -122,23 +121,18 @@ impl AlumetPlugin for KwollectPluginInput {
         let config_cloned = self.config.clone();
         let async_runtime = alumet.async_runtime().clone();
 
-        let start_alumet: OffsetDateTime = SystemTime::now().into();
-        let system_time: SystemTime = convert_to_system_time(start_alumet);
-        let start_utc = convert_to_utc(system_time);
-        let paris_offset = if let Some(hours) = config_cloned.lock().unwrap().utc_offset {
-            FixedOffset::east_opt(hours * 3600).unwrap()
-        } else {
-            FixedOffset::east_opt(0).unwrap() // fallback : UTC
-        };
-        let start_paris = start_utc.with_timezone(&paris_offset);
+        let system_time: SystemTime = SystemTime::now();
+        let start_utc = convert_to_utc(system_time)?;
+        let start_paris = start_utc.in_tz("Europe/Paris")?;
+
         event::end_consumer_measurement().subscribe(move |_evt| {
             log::debug!("End consumer measurement event received");
             let config = config_cloned.lock().unwrap();
             let pipeline_control = control_handle.clone();
-            let end_alumet: OffsetDateTime = SystemTime::now().into();
-            let system_time: SystemTime = convert_to_system_time(end_alumet);
-            let end_utc = convert_to_utc(system_time);
-            let end_paris = end_utc.with_timezone(&paris_offset);
+
+            let system_time: SystemTime = SystemTime::now();
+            let end_utc = convert_to_utc(system_time)?;
+            let end_paris = end_utc.in_tz("Europe/Paris")?;
 
             let config_for_url = Config {
                 site: config.site.clone(),
@@ -146,7 +140,7 @@ impl AlumetPlugin for KwollectPluginInput {
                 metrics: config.metrics.clone(),
                 login: config.login.clone(),
                 password: config.password.clone(),
-                utc_offset: config.utc_offset,
+                utc_offset: config.utc_offset, // may become deprecated/useless TODO + update README ?
             };
 
             let url = build_kwollect_url(&config_for_url, &start_paris, &end_paris);
@@ -260,24 +254,20 @@ fn extract_unit_from_metric_name(metric_name: &str) -> &str {
     normalize_unit(unit_str)
 }
 
-fn convert_to_system_time(offset_date_time: OffsetDateTime) -> SystemTime {
-    SystemTime::from(offset_date_time)
-}
-
-// Convert timestamp (UTC+2) to be able to set the correct timestamp on API request to Grid'5000
-fn convert_to_utc(system_time: SystemTime) -> DateTime<Utc> {
-    system_time.into()
+// Convert system_time in UTC timezone to be able to set the correct timestamp on API request to Grid'5000
+fn convert_to_utc(system_time: SystemTime) -> anyhow::Result<ZonedDateTime> {
+    Ok(ZonedDateTime::try_from(system_time)?.in_tz("UTC")?)
 }
 
 /// Constructs the API URL to query Kwollect via the Grid'5000 API
-fn build_kwollect_url(config: &Config, start: &DateTime<FixedOffset>, end: &DateTime<FixedOffset>) -> String {
+fn build_kwollect_url(config: &Config, start: &ZonedDateTime, end: &ZonedDateTime) -> String {
     format!(
         "https://api.grid5000.fr/stable/sites/{}/metrics?nodes={}&metrics={}&start_time={}&end_time={}",
         config.site,
         config.hostname,
         config.metrics.join(","),
-        start.timestamp(),
-        end.timestamp(),
+        start.timestamp().as_second(),
+        end.timestamp().as_second(),
     )
 }
 
@@ -325,5 +315,72 @@ impl Default for Config {
             password: "password".to_string(),
             utc_offset: Some(2), // UTC+2 (CEST, Central European Summer Time; note: UTC+1/CET applies in winter)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::tz;
+    use jiff::tz::TimeZone;
+    use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn test_convert_to_utc() {
+        // Create a SystemTime from a Unix timestamp
+
+        // Jan 1, 2024 00:00:00 UTC or
+        // Local time: monday 1 january 2024 at 01:00:00 UTC+01:00
+        let timestamp = 1704067200;
+        let time = UNIX_EPOCH + Duration::from_secs(timestamp);
+
+        let start_utc = convert_to_utc(time);
+        assert_eq!(
+            "2024-01-01 00:00:00.000000000 UTC".to_string(),
+            start_utc.unwrap().strftime("%Y-%m-%d %H:%M:%S%.9f UTC").to_string()
+        );
+    }
+
+    #[test]
+    fn test_for_post_pipeline_start() {
+        // Create a SystemTime from a Unix timestamp
+
+        // Jan 1, 2024 00:00:00 UTC or
+        // Local time: monday 1 january 2024 at 01:00:00 UTC+01:00
+        let timestamp_start = 1704067200;
+        let time_start = UNIX_EPOCH + Duration::from_secs(timestamp_start);
+
+        // tz fixed to +01:00
+        let tz = TimeZone::fixed(tz::offset(1));
+
+        let start_utc = convert_to_utc(time_start);
+        let start_paris = start_utc.unwrap().with_time_zone(tz.clone());
+
+        // mock time passing
+        // Jan 1, 2024 00:00:01 UTC or
+        // Local time: monday 1 january 2024 at 01:00:01 UTC+01:00
+        let timestamp_start = 1704067201;
+        let time_end = UNIX_EPOCH + Duration::from_secs(timestamp_start);
+
+        let end_utc = convert_to_utc(time_end);
+        let end_paris = end_utc.unwrap().with_time_zone(tz.clone());
+
+        assert_eq!(
+            "2024-01-01 01:00:00.000 +01:00".to_string(),
+            start_paris.strftime("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
+        );
+        assert_eq!(
+            "2024-01-01 01:00:01.000 +01:00".to_string(),
+            end_paris.strftime("%Y-%m-%d %H:%M:%S%.3f %:z").to_string()
+        );
+
+        // test_build_kwollect_url
+
+        let config_for_url = Config::default();
+        let url = build_kwollect_url(&config_for_url, &start_paris, &end_paris);
+        assert_eq!(
+            "https://api.grid5000.fr/stable/sites/cluster/metrics?nodes=node&metrics=metric&start_time=1704067200&end_time=1704067201",
+            url
+        );
     }
 }

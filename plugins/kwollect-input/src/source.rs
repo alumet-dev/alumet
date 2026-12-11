@@ -9,7 +9,7 @@ use alumet::{
     pipeline::elements::{error::PollError, source::Source},
     resources::{Resource, ResourceConsumer},
 };
-use chrono::DateTime;
+use jiff::Timestamp as JiffTimestamp;
 use std::borrow::Cow::{Borrowed, Owned};
 use std::time::SystemTime;
 
@@ -55,7 +55,7 @@ impl Source for KwollectSource {
             };
 
             let datetime = parse_timestamp(&measure.timestamp)?;
-            let system: SystemTime = datetime.into();
+            let system: SystemTime = datetime.try_into()?;
             let timestamp = Timestamp::from(system);
 
             let measurement_point = MeasurementPoint::new(timestamp, metric_id, resource, consumer, value)
@@ -91,7 +91,7 @@ impl Source for KwollectSource {
     }
 }
 
-/// Parses a timestamp string into a `DateTime<FixedOffset>`.
+/// Parses a timestamp string into a `JiffTimestamp`.
 /// Supports multiple timestamp formats:
 /// - Nanoseconds: `%Y-%m-%dT%H:%M:%S%.9f%:z`
 /// - Microseconds: `%Y-%m-%dT%H:%M:%S%.6f%:z`
@@ -101,50 +101,60 @@ impl Source for KwollectSource {
 /// # Example
 ///
 /// ``` ignore
-/// use chrono::{DateTime, FixedOffset};
+/// use jiff::Timestamp as JiffTimestamp;
 ///
 /// let timestamp = "2025-09-04T12:34:56.123456789+02:00";
-/// let parsed: DateTime<FixedOffset> = parse_timestamp(timestamp).unwrap();
+/// let parsed: JiffTimestamp = parse_timestamp(timestamp).unwrap();
 /// println!("Parsed: {}", parsed);
 /// ```
-pub fn parse_timestamp(timestamp: &str) -> anyhow::Result<DateTime<FixedOffset>> {
-    let formats = [
-        "%Y-%m-%dT%H:%M:%S%.9f%:z", // Nanoseconds
-        "%Y-%m-%dT%H:%M:%S%.6f%:z", // Microseconds
-        "%Y-%m-%dT%H:%M:%S%.3f%:z", // Milliseconds
-        "%Y-%m-%dT%H:%M:%S%:z",     // No fractions
-    ];
-    formats
-        .iter()
-        .find_map(|format| DateTime::parse_from_str(timestamp, format).ok())
-        .ok_or_else(|| anyhow::anyhow!("Failed to parse timestamp '{}': invalid format", timestamp))
+pub fn parse_timestamp(timestamp: &str) -> anyhow::Result<JiffTimestamp> {
+    let ts: JiffTimestamp = timestamp.parse()?;
+    return Ok(ts);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::tz;
+    use jiff::tz::TimeZone;
 
     #[test]
     fn test_parse_timestamp() {
+        // tz fixed to +02:00
+        let tz = TimeZone::fixed(tz::offset(2));
+
         // Test nanoseconds
         let timestamp_ns = "2025-09-04T12:34:56.123456789+02:00";
-        let parsed_ns = parse_timestamp(timestamp_ns).unwrap();
-        assert_eq!(parsed_ns.to_string(), "2025-09-04 12:34:56.123456789 +02:00");
+
+        let parsed_ns = parse_timestamp(timestamp_ns).unwrap().to_zoned_datetime(tz.clone());
+        assert_eq!(
+            parsed_ns.strftime("%Y-%m-%d %H:%M:%S%.9f %:z").to_string(),
+            "2025-09-04 12:34:56.123456789 +02:00"
+        );
 
         // Test microseconds
         let timestamp_us = "2025-09-04T12:34:56.123456+02:00";
-        let parsed_us = parse_timestamp(timestamp_us).unwrap();
-        assert_eq!(parsed_us.to_string(), "2025-09-04 12:34:56.123456 +02:00");
+        let parsed_us = parse_timestamp(timestamp_us).unwrap().to_zoned_datetime(tz.clone());
+        assert_eq!(
+            parsed_us.strftime("%Y-%m-%d %H:%M:%S%.6f %:z").to_string(),
+            "2025-09-04 12:34:56.123456 +02:00"
+        );
 
         // Test milliseconds
         let timestamp_ms = "2025-09-04T12:34:56.123+02:00";
-        let parsed_ms = parse_timestamp(timestamp_ms).unwrap();
-        assert_eq!(parsed_ms.to_string(), "2025-09-04 12:34:56.123 +02:00");
+        let parsed_ms = parse_timestamp(timestamp_ms).unwrap().to_zoned_datetime(tz.clone());
+        assert_eq!(
+            parsed_ms.strftime("%Y-%m-%d %H:%M:%S%.3f %:z").to_string(),
+            "2025-09-04 12:34:56.123 +02:00"
+        );
 
         // Test no fractions
         let timestamp_no_fraction = "2025-09-04T12:34:56+02:00";
-        let parsed_no_fraction = parse_timestamp(timestamp_no_fraction).unwrap();
-        assert_eq!(parsed_no_fraction.to_string(), "2025-09-04 12:34:56 +02:00");
+        let parsed_no_fraction = parse_timestamp(timestamp_no_fraction).unwrap().to_zoned_datetime(tz);
+        assert_eq!(
+            parsed_no_fraction.strftime("%Y-%m-%d %H:%M:%S%.0f %:z").to_string(),
+            "2025-09-04 12:34:56 +02:00"
+        );
 
         // Test invalid format
         let timestamp_invalid = "2025-09-04 12:34:56";
