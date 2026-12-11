@@ -330,7 +330,7 @@ mod tests {
         // Create a SystemTime from a Unix timestamp
 
         // Jan 1, 2024 00:00:00 UTC or
-        // Local time: lundi 1 janvier 2024 à 01:00:00 UTC+01:00
+        // Local time: monday 1 january 2024 at 01:00:00 UTC+01:00
         let timestamp = 1704067200;
         let time = UNIX_EPOCH + Duration::from_secs(timestamp);
 
@@ -346,7 +346,7 @@ mod tests {
         // Create a SystemTime from a Unix timestamp
 
         // Jan 1, 2024 00:00:00 UTC or
-        // Local time: lundi 1 janvier 2024 à 01:00:00 UTC+01:00
+        // Local time: monday 1 january 2024 at 01:00:00 UTC+01:00
         let timestamp_start = 1704067200;
         let time_start = UNIX_EPOCH + Duration::from_secs(timestamp_start);
 
@@ -358,7 +358,7 @@ mod tests {
 
         // mock time passing
         // Jan 1, 2024 00:00:01 UTC or
-        // Local time: lundi 1 janvier 2024 à 01:00:01 UTC+01:00
+        // Local time: monday 1 january 2024 at 01:00:01 UTC+01:00
         let timestamp_start = 1704067201;
         let time_end = UNIX_EPOCH + Duration::from_secs(timestamp_start);
 
