@@ -8,7 +8,6 @@ license.workspace = true
 [dependencies]
 alumet.workspace = true
 anyhow.workspace = true
-chrono = "0.4.41"
 jiff = "1.1.0"
 log.workspace = true
 serde = { workspace = true, features = ["derive"] }
