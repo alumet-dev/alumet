@@ -4,7 +4,7 @@ use util_cgroups::Cgroup;
 
 use crate::{
     Config,
-    attr::{SlurmJobTagger, find_jobid_in_attrs, find_key_in_attrs},
+    attr::{JobAttrs, SlurmJobTagger},
     config::JobMonitoringLevel,
 };
 use util_cgroups_plugins::{
@@ -36,51 +36,19 @@ impl JobSourceSetup {
     }
 }
 
-struct JobAttrs {
-    job_id: Option<u64>,
-    step_id: Option<String>,
-    substep_id: Option<String>,
-    task_id: Option<String>,
-}
-
-impl JobAttrs {
-    fn from(attrs: &[(String, AttributeValue)]) -> Self {
-        let job_id = find_jobid_in_attrs(attrs);
-        let step_id = find_key_in_attrs("step_id", attrs);
-        let substep_id = find_key_in_attrs("substep_id", attrs);
-        let task_id = find_key_in_attrs("task_id", attrs);
-        Self {
-            job_id,
-            step_id,
-            substep_id,
-            task_id,
-        }
-    }
-
-    fn job_level(&self) -> Option<JobMonitoringLevel> {
-        self.job_id?;
-
-        let lvl = if self.task_id.is_some() {
-            JobMonitoringLevel::Task
-        } else if self.substep_id.is_some() {
-            JobMonitoringLevel::SubStep
-        } else if self.step_id.is_some() {
-            JobMonitoringLevel::Step
-        } else {
-            JobMonitoringLevel::Job
-        };
-        Some(lvl)
-    }
-}
-
 fn source_name(attrs: &JobAttrs, cgroup: &Cgroup) -> String {
-    match attrs.job_id {
+    match &attrs.job_ident {
         None => format!("cgroup {}", cgroup.unique_name()),
-        Some(job_id) => {
+        Some(ident) => {
             // With psslurm, it's possible to have a "task" level directly in a job, so be careful.
             // Consider each part independently, and join them like "a.b.c"
-            let job_id = job_id.to_string();
-            let parts = [&Some(job_id), &attrs.step_id, &attrs.substep_id, &attrs.task_id];
+            let job_id_or_sluid = ident.to_string();
+            let parts = [
+                &Some(job_id_or_sluid),
+                &attrs.step_id,
+                &attrs.substep_id,
+                &attrs.task_id,
+            ];
             parts.into_iter().flatten().join(".")
         }
     }
@@ -146,7 +114,7 @@ impl CgroupSetupCallback for JobSourceSetup {
 
 #[cfg(test)]
 mod tests {
-    use super::{JobAttrs, JobMonitoringLevel, JobSourceSetup};
+    use super::{JobMonitoringLevel, JobSourceSetup};
     use crate::{
         attr::{JOB_REGEX_PSSLURM, JOB_REGEX_SLURM2, JobCgroupRegexExtractorStrategy, SlurmJobTagger},
         source::SourcePreparation,
@@ -155,57 +123,6 @@ mod tests {
     use std::{path::PathBuf, time::Duration};
     use util_cgroups::{Cgroup, CgroupHierarchy, CgroupVersion};
     use util_cgroups_plugins::{cgroup_events::CgroupSetupCallback, regex::RegexAttributesExtrator};
-
-    #[test]
-    fn job_level_from_attrs() {
-        let attrs = JobAttrs {
-            job_id: None,
-            step_id: None,
-            substep_id: None,
-            task_id: None,
-        };
-        assert_eq!(attrs.job_level(), None);
-
-        let attrs = JobAttrs {
-            job_id: Some(123),
-            step_id: None,
-            substep_id: None,
-            task_id: None,
-        };
-        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Job));
-
-        let attrs = JobAttrs {
-            job_id: Some(1),
-            step_id: Some(String::from("2")),
-            substep_id: None,
-            task_id: None,
-        };
-        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Step));
-
-        let attrs = JobAttrs {
-            job_id: Some(1),
-            step_id: Some(String::from("2")),
-            substep_id: Some(String::from("3")),
-            task_id: None,
-        };
-        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::SubStep));
-
-        let attrs = JobAttrs {
-            job_id: Some(1),
-            step_id: Some(String::from("2")),
-            substep_id: Some(String::from("3")),
-            task_id: Some(String::from("4")),
-        };
-        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Task));
-
-        let attrs = JobAttrs {
-            job_id: Some(1),
-            step_id: None,
-            substep_id: None,
-            task_id: Some(String::from("tasks")),
-        };
-        assert_eq!(attrs.job_level(), Some(JobMonitoringLevel::Task));
-    }
 
     #[test]
     fn source_setup_for_psslurm_cgroupv2() {
