@@ -3282,7 +3282,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "time",
 ]
 
 [[package]]
