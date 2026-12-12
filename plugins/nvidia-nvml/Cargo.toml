@@ -27,6 +27,7 @@ tempfile.workspace = true
 mockall = {version = "0.14.0" }
 alumet = { workspace = true, features = ["test"]}
 insta = "1.49.0"
+tokio = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true
