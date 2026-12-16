@@ -1,6 +1,6 @@
 [package]
 name = "plugin-amd-gpu"
-version = "1.1.0"
+version = "1.1.1"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -17,7 +17,7 @@ amd-smi-wrapper = { git = "https://github.com/alumet-dev/amd-smi-wrapper.git", v
 alumet = { workspace = true, features = ["test"] }
 toml.workspace = true
 env_logger.workspace = true
-amd-smi-wrapper = { git = "https://github.com/alumet-dev/amd-smi-wrapper.git", version = "0.7.1", features = ["mock"]}
+amd-smi-wrapper = { git = "https://github.com/alumet-dev/amd-smi-wrapper.git", version = "0.7.2", features = ["mock"]}
 amd-smi-wrapper-sys = { git = "https://github.com/alumet-dev/amd-smi-wrapper.git", version = "1.1.1" }
 
 [lints]
