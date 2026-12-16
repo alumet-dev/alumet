@@ -203,6 +203,10 @@ pub(crate) async fn run_managed(
                     );
                 }
                 TaskState::Pause => {
+                    if !buffer.is_empty() {
+                        log::debug!("flushing {source_name} before pausing it");
+                        buffer = flush(buffer, &tx, &source_name).await;
+                    }
                     log::trace!("{source_name} has been paused; resetting its internal state");
                     if let Err(e) = source.reset() {
                         log::error!("Failed to reset {source_name}: {e:?}");
