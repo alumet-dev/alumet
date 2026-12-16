@@ -436,41 +436,40 @@ impl<D: NvmlDevice> Source for FullSource<D> {
         }
 
         // Push requested GPM metrics
-        if features.gpm_metrics
-            && !self.gpm_keys.is_empty()
-            && let Some(previous_sample) = self.previous_gpm_sample
-        {
+        if features.gpm_metrics && !self.gpm_keys.is_empty() {
             // creating a new sample
             let new_sample = device.create_gpm_sample();
-            // Computing metrics between previous and current sample. This will not drop the samples
-            let gpm_metrics = device.gpm_metrics_get(previous_sample, new_sample, self.gpm_keys.as_slice())?;
-            for gpm_metric in gpm_metrics {
-                let Ok(gpm_metric_result) = gpm_metric else { continue };
-                let gpm_id = gpm_metric_result.clone().metric_id;
-                let gpm_value = gpm_metric_result.value;
+            if let Some(previous_sample) = self.previous_gpm_sample.replace(new_sample) {
+                // Computing metrics between previous and current sample. This will not drop the samples
+                let gpm_metrics = device.gpm_metrics_get(previous_sample, new_sample, self.gpm_keys.as_slice())?;
+                for gpm_metric in gpm_metrics {
+                    let Ok(gpm_metric_result) = gpm_metric else { continue };
+                    let gpm_id = gpm_metric_result.clone().metric_id;
+                    let gpm_value = gpm_metric_result.value;
 
-                if let Some(&alumet_metric) = {
-                    let metrics = &self.metrics;
-                    metrics.gpm_metrics.get(&gpm_id)
-                } {
-                    // pushing the gpm metric, with the corresponding alumet metric id and attributes
-                    measurements.push(
-                        MeasurementPoint::new(
-                            timestamp,
-                            alumet_metric,
-                            self.resource.clone(),
-                            consumer.clone(),
-                            gpm_value as u64,
+                    if let Some(&alumet_metric) = {
+                        let metrics = &self.metrics;
+                        metrics.gpm_metrics.get(&gpm_id)
+                    } {
+                        // pushing the gpm metric, with the corresponding alumet metric id and attributes
+                        measurements.push(
+                            MeasurementPoint::new(
+                                timestamp,
+                                alumet_metric,
+                                self.resource.clone(),
+                                consumer.clone(),
+                                gpm_value as u64,
+                            )
+                            .with_attr_vec(match_gpm_id_to_attributes(&gpm_id)),
                         )
-                        .with_attr_vec(match_gpm_id_to_attributes(&gpm_id)),
-                    )
+                    }
                 }
+                // replace previous sample by the new one
+                self.previous_gpm_sample = Some(new_sample);
+                // we can now drop the previous sample
+                // SAFETY: previous_sample not used after this
+                unsafe { device.drop_gpm_sample(previous_sample) };
             }
-            // replace previous sample by the new one
-            self.previous_gpm_sample = Some(new_sample);
-            // we can now drop the previous sample
-            // SAFETY: previous_sample not used after this
-            unsafe { device.drop_gpm_sample(previous_sample) };
         }
 
         Ok(())
@@ -479,6 +478,11 @@ impl<D: NvmlDevice> Source for FullSource<D> {
     fn reset(&mut self) -> anyhow::Result<()> {
         self.energy_counter.reset();
         self.last_poll_timestamp = None;
+        if let Some(previous_sample) = self.previous_gpm_sample.take() {
+            // SAFETY: previous_sample not used after this
+            unsafe { self.device.inner.drop_gpm_sample(previous_sample) };
+        };
+
         Ok(())
     }
 }
