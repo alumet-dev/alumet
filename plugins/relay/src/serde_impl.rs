@@ -1,8 +1,9 @@
 use std::time::{Duration, SystemTime};
 
 use alumet::{
-    measurement::{AttributeValue, MeasurementBuffer, MeasurementPoint, Timestamp, WrappedMeasurementValue},
+    measurement::{AttributeValue, MeasurementBuffer, MeasurementPoint, SourceTag, Timestamp, WrappedMeasurementValue},
     metrics::RawMetricId,
+    pipeline::naming::SourceName,
     resources::{Resource, ResourceConsumer},
 };
 use anyhow::Context;
@@ -161,6 +162,41 @@ pub enum TypedValue<'a> {
     ListU64(Vec<u64>), // TODO optimize
 }
 
+/// Measurement points produced by a single source, with the tag of that source,
+/// so that the identity and poll interval of the producer survive serialization.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SerdeSegment<'a> {
+    pub tag: Option<SerdeSourceTag>,
+    pub points: SerdeMeasurementBuffer<'a>,
+}
+
+/// Wire representation of a [`SourceTag`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SerdeSourceTag {
+    pub plugin: String,
+    pub source_name: String,
+    pub poll_interval: Option<Duration>,
+}
+
+impl From<&SourceTag> for SerdeSourceTag {
+    fn from(tag: &SourceTag) -> Self {
+        Self {
+            plugin: tag.name.plugin().to_owned(),
+            source_name: tag.name.source().to_owned(),
+            poll_interval: tag.poll_interval,
+        }
+    }
+}
+
+impl From<SerdeSourceTag> for SourceTag {
+    fn from(tag: SerdeSourceTag) -> Self {
+        Self {
+            name: SourceName::new(tag.plugin, tag.source_name),
+            poll_interval: tag.poll_interval,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct UnixTimestamp {
     secs: u64,
@@ -215,5 +251,39 @@ impl<'a> From<&'a Timestamp> for UnixTimestamp {
     fn from(value: &'a Timestamp) -> Self {
         let (secs, nanos) = value.to_unix_timestamp();
         Self { secs, nanos }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use alumet::pipeline::naming::SourceName;
+
+    use super::*;
+
+    #[test]
+    fn segment_roundtrip_preserves_source_tag() {
+        let mut buf = MeasurementBuffer::new();
+        buf.push(MeasurementPoint::new_untyped(
+            Timestamp::now(),
+            RawMetricId::from_u64(3),
+            Resource::LocalMachine,
+            ResourceConsumer::LocalMachine,
+            WrappedMeasurementValue::U64(42),
+        ));
+        let tag = SourceTag {
+            name: SourceName::from_str("procfs", "kernel"),
+            poll_interval: Some(Duration::from_millis(250)),
+        };
+        let segment = SerdeSegment {
+            tag: Some(SerdeSourceTag::from(&tag)),
+            points: SerdeMeasurementBuffer::Borrowed(&buf),
+        };
+        let bytes = postcard::to_allocvec(&segment).unwrap();
+        let decoded: SerdeSegment<'_> = postcard::from_bytes(&bytes).unwrap();
+        let decoded_tag = decoded.tag.map(SourceTag::from).expect("the tag should survive");
+        assert_eq!(decoded_tag, tag);
+        assert_eq!(decoded.points.borrowed().len(), 1);
     }
 }

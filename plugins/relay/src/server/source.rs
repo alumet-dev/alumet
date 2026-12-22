@@ -85,11 +85,15 @@ impl TcpSource {
                     .await?;
             }
             MessageEnum::SendMeasurements(send_measurements) => {
-                let mut alumet_measurements = send_measurements.buf.owned();
-                // convert the metrics
-                self.metrics.convert_all(&remote_name, &mut alumet_measurements)?;
-                // send them
-                self.out_tx.send(alumet_measurements).await?;
+                for segment in send_measurements.segments {
+                    let mut alumet_measurements = segment.points.owned();
+                    // restore the tag (name + poll interval) of the source that produced these measurements
+                    alumet_measurements.producer = segment.tag.map(alumet::measurement::SourceTag::from);
+                    // convert the metrics
+                    self.metrics.convert_all(&remote_name, &mut alumet_measurements)?;
+                    // send them
+                    self.out_tx.send(alumet_measurements).await?;
+                }
             }
             _ => unreachable!(),
         }

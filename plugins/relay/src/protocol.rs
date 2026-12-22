@@ -17,7 +17,7 @@ use crate::serde_impl;
 /// Version number of the current protocol.
 ///
 /// IMPORTANT: you must increase this number when the protocol changes.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Maximum size (in bytes) of a message body.
 ///
@@ -116,7 +116,9 @@ pub enum MetricType {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SendMeasurements<'s> {
-    pub buf: serde_impl::SerdeMeasurementBuffer<'s>,
+    /// One segment per producer source, so that the source tag
+    /// (name + poll interval snapshot) survives the serialization.
+    pub segments: Vec<serde_impl::SerdeSegment<'s>>,
 }
 
 /// Allows to read/write protocol messages from/to an asynchronous IO stream.
