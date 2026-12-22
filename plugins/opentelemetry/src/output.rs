@@ -108,8 +108,7 @@ impl alumet::pipeline::Output for OpenTelemetryOutput {
             attributes.sort_by(|a, b| a.key.cmp(&b.key));
 
             // Attach the poll interval to delta metrics (see Config.delta_metrics):
-            // computed for local sources (follows socket-control changes),
-            // restored from the relay attribute for remote measurements.
+            // from the tag of the buffer, which is also restored for relayed measurements.
             if self.delta_metrics.contains(full_metric.name.as_str()) {
                 if let Some(interval) = ctx.poll_interval_for(measurements, m) {
                     attributes.push(make_kv(alumet::measurement::POLL_INTERVAL_ATTRIBUTE, interval));
@@ -147,6 +146,63 @@ impl alumet::pipeline::Output for OpenTelemetryOutput {
             // Push the data point to the existing (or new) OtelMetric
             if let Some(metric::Data::Gauge(ref mut gauge)) = entry.data {
                 gauge.data_points.push(data_point);
+            }
+        }
+
+        // Expose the poll interval of the source that produced these measurements
+        // as a dedicated gauge (one data point per source), so that it can be used in
+        // calculations without depending on the rate of the measurements themselves.
+        if let Some(tag) = &measurements.producer {
+            if let Some(interval) = tag.poll_interval {
+                let mut attributes = vec![
+                    make_kv("source_plugin", tag.name.plugin()),
+                    make_kv("source_name", tag.name.source()),
+                ];
+                // on a relay server, distinguish the sources of different clients
+                if let Some((_, client)) = measurements
+                    .iter()
+                    .find_map(|p| p.attributes().find(|(k, _)| *k == "relay_client"))
+                {
+                    attributes.push(make_kv("relay_client", client.to_string()));
+                }
+                attributes.sort_by(|a, b| a.key.cmp(&b.key));
+
+                let time_unix_nano = measurements
+                    .iter()
+                    .last()
+                    .map(|p| {
+                        p.timestamp
+                            .duration_since(std::time::UNIX_EPOCH.into())
+                            .map(|d| d.as_nanos() as u64)
+                            .map_err(|e| anyhow::anyhow!("invalid timestamp: {e}"))
+                    })
+                    .transpose()
+                    .map_err(WriteError::from)?
+                    .unwrap_or_default();
+
+                let data_point = NumberDataPoint {
+                    attributes,
+                    start_time_unix_nano: 0,
+                    time_unix_nano,
+                    value: Some(Value::AsDouble(interval.as_millis() as f64)),
+                    ..Default::default()
+                };
+
+                // same spelling as the attribute, so metric and attribute share one name
+                let name = alumet::measurement::POLL_INTERVAL_ATTRIBUTE.to_string();
+                let entry = self.metric_map.entry(name.clone()).or_insert_with(|| OtelMetric {
+                    name,
+                    description: "Poll interval of the source that produced the measurements, in milliseconds."
+                        .to_string(),
+                    unit: String::new(),
+                    data: Some(metric::Data::Gauge(Gauge {
+                        data_points: Vec::new(),
+                    })),
+                    ..Default::default()
+                });
+                if let Some(metric::Data::Gauge(ref mut gauge)) = entry.data {
+                    gauge.data_points.push(data_point);
+                }
             }
         }
 

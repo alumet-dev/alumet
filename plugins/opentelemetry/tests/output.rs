@@ -28,8 +28,8 @@ use alumet::{
         self,
         plugin::{PluginInfo, PluginSet},
     },
-    measurement::{MeasurementBuffer, MeasurementPoint, Timestamp, WrappedMeasurementValue},
-    pipeline::naming::OutputName,
+    measurement::{MeasurementBuffer, MeasurementPoint, SourceTag, Timestamp, WrappedMeasurementValue},
+    pipeline::naming::{OutputName, SourceName},
     plugin::PluginMetadata,
     resources::{Resource, ResourceConsumer},
     test::{RuntimeExpectations, runtime::OutputCheckInputContext},
@@ -788,6 +788,63 @@ fn instrumentation_scope_identifies_alumet() {
                 "scope attribute 'tool' should be 'alumet'"
             );
         }
+    };
+
+    run_agent(plugins, make_input, check_output);
+}
+
+/// A buffer tagged with the poll interval of its source also produces a dedicated
+/// `alumet_poll_interval_ms` gauge, alongside the measurements themselves.
+#[test]
+#[serial]
+fn write_poll_interval_gauge_from_buffer_tag() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (collector, addr) = rt.block_on(spawn_mock_collector());
+
+    let plugin_config = Config {
+        collector_host: format!("http://{}", addr),
+        prefix: String::new(),
+        suffix: String::new(),
+        use_unit_display_name: false,
+        add_attributes_to_labels: false,
+        delta_metrics: Vec::new(),
+    };
+    let plugins = add_plugins(plugin_config);
+
+    let make_input = move |ctx: &mut OutputCheckInputContext| -> MeasurementBuffer {
+        let metric = ctx.metrics().by_name("dummy").expect("metric should exist").0;
+        let mut buf = MeasurementBuffer::new();
+        buf.push(MeasurementPoint::new_untyped(
+            Timestamp::from(UNIX_EPOCH + Duration::from_nanos(1_000_000_000)),
+            metric,
+            Resource::LocalMachine,
+            ResourceConsumer::LocalMachine,
+            WrappedMeasurementValue::U64(1),
+        ));
+        buf.producer = Some(SourceTag {
+            name: SourceName::from_str("procfs", "kernel"),
+            poll_interval: Some(Duration::from_millis(250)),
+        });
+        buf
+    };
+
+    let collector_for_check = collector.clone();
+    let check_output = move || {
+        let metric = find_metric(&collector_for_check, alumet::measurement::POLL_INTERVAL_ATTRIBUTE);
+        let gauge = match &metric.data {
+            Some(opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge(g)) => g,
+            other => panic!("expected Gauge, got {:?}", other),
+        };
+        assert_eq!(gauge.data_points.len(), 1, "one data point per source");
+        let dp = &gauge.data_points[0];
+        match &dp.value {
+            Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(v)) => {
+                assert!((*v - 250.0).abs() < f64::EPSILON, "value should be the poll interval in ms: {v}");
+            }
+            other => panic!("unexpected value type: {:?}", other),
+        }
+        assert_eq!(attr_str(&dp.attributes, "source_plugin"), Some("procfs"));
+        assert_eq!(attr_str(&dp.attributes, "source_name"), Some("kernel"));
     };
 
     run_agent(plugins, make_input, check_output);

@@ -104,8 +104,7 @@ impl alumet::pipeline::Output for PrometheusOutput {
             labels.sort_by(|a, b| a.0.cmp(&b.0));
 
             // Attach the poll interval to delta metrics (see Config.delta_metrics):
-            // computed for local sources (follows socket-control changes),
-            // restored from the relay attribute for remote measurements.
+            // from the tag of the buffer, which is also restored for relayed measurements.
             if self.delta_metrics.contains(full_metric.name.as_str()) {
                 if let Some(interval) = ctx.poll_interval_for(measurements, m) {
                     labels.push((alumet::measurement::POLL_INTERVAL_ATTRIBUTE.to_string(), interval));
@@ -139,8 +138,69 @@ impl alumet::pipeline::Output for PrometheusOutput {
             gauge.set(m.value.as_f64());
         }
 
+        // Expose the poll interval of the source that produced these measurements
+        // as a dedicated gauge (one series per source), so that it can be used in
+        // calculations without depending on the rate of the measurements themselves.
+        if let Some(tag) = &measurements.producer {
+            if let Some(interval) = tag.poll_interval {
+                let name = alumet::measurement::POLL_INTERVAL_ATTRIBUTE;
+                let family = if let Some(family) = metrics.get(name) {
+                    family
+                } else {
+                    let family = Family::<Vec<(String, String)>, Gauge<f64, AtomicU64>>::default();
+                    register_family(
+                        &mut registry,
+                        name.to_string(),
+                        "Poll interval of the source that produced the measurements, in milliseconds.",
+                        String::new(),
+                        family.clone(),
+                    );
+                    metrics.insert(name.to_string(), family.clone());
+                    metrics
+                        .get(name)
+                        .ok_or_else(|| WriteError::Fatal(anyhow::anyhow!("Failed to retrieve metric after registration")))?
+                };
+                set_poll_interval(family, tag, measurements, interval);
+            }
+        }
+
         Ok(())
     }
+}
+
+/// The label set of the poll interval gauge: one series per source,
+/// disambiguated by client on a relay server (relay_client attribute, added by the relay plugin).
+fn poll_interval_labels(
+    tag: &alumet::measurement::SourceTag,
+    measurements: &MeasurementBuffer,
+) -> Vec<(String, String)> {
+    let mut labels = vec![
+        (
+            "source_plugin".to_string(),
+            sanitize_name(tag.name.plugin().to_owned()),
+        ),
+        (
+            "source_name".to_string(),
+            sanitize_name(tag.name.source().to_owned()),
+        ),
+    ];
+    if let Some((_, client)) = measurements
+        .iter()
+        .find_map(|p| p.attributes().find(|(k, _)| *k == "relay_client"))
+    {
+        labels.push(("relay_client".to_string(), client.to_string()));
+    }
+    labels
+}
+
+fn set_poll_interval(
+    family: &Family<Vec<(String, String)>, Gauge<f64, AtomicU64>>,
+    tag: &alumet::measurement::SourceTag,
+    measurements: &MeasurementBuffer,
+    interval: std::time::Duration,
+) {
+    let labels = poll_interval_labels(tag, measurements);
+    family.get_or_create(&labels).set(interval.as_millis() as f64);
 }
 
 /// Registers a metric family: `register_with_unit` when it has a unit (added as a name
@@ -213,11 +273,10 @@ mod tests {
         units::{PrefixedUnit, Unit, UnitPrefix},
     };
 
-    use crate::output::{get_unit_string, register_family, sanitize_name};
+    use crate::output::{get_unit_string, register_family, sanitize_name, set_poll_interval};
 
     #[test]
-    fn test_sanitize_name() {
-        assert_eq!(sanitize_name("".to_string()), "".to_string());
+    fn test_sanitize_name() {        assert_eq!(sanitize_name("".to_string()), "".to_string());
         assert_eq!(sanitize_name("abc".to_string()), "abc".to_string());
         assert_eq!(sanitize_name("123avc".to_string()), "_23avc".to_string());
         assert_eq!(sanitize_name("cpu_percent_%".to_string()), "cpu_percent__".to_string());
@@ -307,6 +366,47 @@ mod tests {
         assert!(
             buf.contains("kernel_context_switches_alumet{"),
             "unitless metric should still be exported:\n{buf}"
+        );
+    }
+
+    /// A buffer tagged with the poll interval of its source produces a dedicated
+    /// `alumet_poll_interval_ms` gauge, labelled by source (and by client on a relay server).
+    #[test]
+    fn poll_interval_gauge_exported_from_buffer_tag() {
+        use alumet::measurement::{MeasurementBuffer, MeasurementPoint, SourceTag, Timestamp, WrappedMeasurementValue};
+        use alumet::pipeline::naming::SourceName;
+        use alumet::resources::{Resource, ResourceConsumer};
+        use prometheus_client::encoding::text::encode;
+        use prometheus_client::metrics::{family::Family, gauge::Gauge};
+        use prometheus_client::registry::Registry;
+        use std::sync::atomic::AtomicU64;
+
+        let tag = SourceTag {
+            name: SourceName::from_str("procfs", "kernel"),
+            poll_interval: Some(std::time::Duration::from_millis(250)),
+        };
+        let mut buf = MeasurementBuffer::new();
+        let mut point = MeasurementPoint::new_untyped(
+            Timestamp::now(),
+            alumet::metrics::RawMetricId::from_u64(1),
+            Resource::LocalMachine,
+            ResourceConsumer::LocalMachine,
+            WrappedMeasurementValue::U64(1),
+        );
+        // points of relayed buffers carry the client identity added by the relay server
+        point.add_attr("relay_client", "node-1");
+        buf.push(point);
+
+        let family = Family::<Vec<(String, String)>, Gauge<f64, AtomicU64>>::default();
+        set_poll_interval(&family, &tag, &buf, tag.poll_interval.unwrap());
+
+        let mut registry = Registry::default();
+        registry.register("alumet_poll_interval_ms", "Poll interval of the source, in milliseconds.", family.clone());
+        let mut text = String::new();
+        encode(&mut text, &registry).unwrap();
+        assert!(
+            text.contains("alumet_poll_interval_ms{source_plugin=\"procfs\",source_name=\"kernel\",relay_client=\"node-1\"} 250"),
+            "expected the poll interval gauge in the exposition:\n{text}"
         );
     }
 }

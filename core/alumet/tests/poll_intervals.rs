@@ -30,8 +30,8 @@ const HOUR: Duration = Duration::from_secs(3600);
 const FAST: Duration = Duration::from_millis(500);
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// (metric name, poll intervals seen by the output) for each measurement written.
-type Observations = Arc<Mutex<Vec<(String, Vec<Duration>)>>>;
+/// (metric name, poll interval seen by the output) for each measurement written.
+type Observations = Arc<Mutex<Vec<(String, Option<Duration>)>>>;
 
 fn init_plugin(observations: Observations) -> impl FnOnce(ConfigTable) -> anyhow::Result<Box<dyn Plugin>> {
     move |_| Ok(Box::new(TestPlugin { observations }))
@@ -128,6 +128,7 @@ struct RecordingOutput {
 
 impl Output for RecordingOutput {
     fn write(&mut self, measurements: &MeasurementBuffer, ctx: &OutputContext) -> Result<(), WriteError> {
+        let interval = ctx.poll_interval_of(measurements);
         let mut obs = self.observations.lock().unwrap();
         for m in measurements {
             let name = ctx
@@ -136,8 +137,7 @@ impl Output for RecordingOutput {
                 .ok_or_else(|| WriteError::Fatal(anyhow::anyhow!("unknown metric")))?
                 .name
                 .clone();
-            let intervals = ctx.poll_intervals_of(measurements, &m.metric);
-            obs.push((name, intervals));
+            obs.push((name, interval));
         }
         Ok(())
     }
@@ -172,14 +172,14 @@ fn output_sees_exact_poll_interval_of_each_source() {
     // first round: both sources still poll at HOUR (per-source, exact)
     // second round: src_a has been reconfigured to FAST, src_b is untouched.
     let expected = [
-        ("metric_a".to_string(), vec![HOUR]),
-        ("metric_shared".to_string(), vec![HOUR]),
-        ("metric_b".to_string(), vec![HOUR]),
-        ("metric_shared".to_string(), vec![HOUR]),
-        ("metric_a".to_string(), vec![FAST]),
-        ("metric_shared".to_string(), vec![FAST]),
-        ("metric_b".to_string(), vec![HOUR]),
-        ("metric_shared".to_string(), vec![HOUR]),
+        ("metric_a".to_string(), Some(HOUR)),
+        ("metric_shared".to_string(), Some(HOUR)),
+        ("metric_b".to_string(), Some(HOUR)),
+        ("metric_shared".to_string(), Some(HOUR)),
+        ("metric_a".to_string(), Some(FAST)),
+        ("metric_shared".to_string(), Some(FAST)),
+        ("metric_b".to_string(), Some(HOUR)),
+        ("metric_shared".to_string(), Some(HOUR)),
     ];
     assert_eq!(obs.len(), expected.len(), "observations: {obs:?}");
     for (observed, expected) in obs.iter().zip(&expected) {

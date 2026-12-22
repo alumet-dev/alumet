@@ -5,7 +5,7 @@ use std::{
 };
 
 use alumet::{
-    measurement::{MeasurementBuffer, POLL_INTERVAL_ATTRIBUTE},
+    measurement::{MeasurementBuffer, SourceTag},
     metrics::{Metric, RawMetricId, online::MetricReader},
     pipeline::elements::output::{AsyncOutputStream, interface::StreamRecvError},
 };
@@ -21,7 +21,9 @@ pub struct TcpOutput {
     settings: Settings,
     alumet: AlumetLink,
     out_relay: protocol::MessageStream<TcpStream>,
-    buffer: MeasurementBuffer,
+    /// Measurements waiting to be sent, in one buffer per producer source,
+    /// so that the tag of each source survives until serialization.
+    buffers: Vec<(Option<SourceTag>, MeasurementBuffer)>,
     buffer_last_send: Instant,
 }
 
@@ -86,83 +88,102 @@ impl TcpOutput {
         let out_relay = res.unwrap();
         log::info!("Successfully connected to relay server.");
 
-        // Create a buffer for sending measurements in a more efficient way.
-        let buffer = MeasurementBuffer::with_capacity(settings.buffer.initial_capacity);
-
         Ok(TcpOutput {
             settings,
             alumet,
             out_relay,
-            buffer,
+            buffers: Vec::new(),
             buffer_last_send: Instant::now(),
         })
     }
 
     /// Serialize the measurements and send the result via TCP.
-    async fn send_measurements(&mut self, mut measurements: MeasurementBuffer) -> Result<(), protocol::Error> {
+    async fn send_measurements(&mut self, measurements: MeasurementBuffer) -> Result<(), protocol::Error> {
         let now = Instant::now();
-        let size_limit_reached = self.buffer.len() + measurements.len() > self.settings.buffer.max_length;
+        let buffered_len: usize = self.buffers.iter().map(|(_, buf)| buf.len()).sum();
+        let size_limit_reached = buffered_len + measurements.len() > self.settings.buffer.max_length;
         let timeout_expired = (now - self.buffer_last_send) > self.settings.buffer.timeout;
 
         log::trace!("size_limit_reached={size_limit_reached}, timeout_expired={timeout_expired}, now={now:?}");
 
-        // Carry the poll interval of the producer source as a measurement attribute,
-        // so that it survives the merging of buffers from different sources and the
-        // serialization, and can be used by the server (and further hops) to annotate
-        // measurements. This must be done before `merge`, as merging drops buffer-level metadata.
-        if let Some(interval) = measurements.producer.as_ref().and_then(|tag| tag.poll_interval) {
-            let value = interval.as_millis().to_string();
-            for m in measurements.iter_mut() {
-                m.add_attr(POLL_INTERVAL_ATTRIBUTE, value.clone());
-            }
-        }
-
-        if !size_limit_reached {
-            self.buffer.merge(&mut measurements);
-        }
         // TODO it would be better to use a transform step for the buffering, wouldn't it?
-
-        if size_limit_reached || timeout_expired {
+        if size_limit_reached {
+            // the new measurements do not fit: send what is buffered, then start over with them
             self.buffer_last_send = now;
-            let msg = protocol::MessageBody {
-                sender: self.settings.client_name.clone(),
-                content: protocol::MessageEnum::SendMeasurements(protocol::SendMeasurements {
-                    buf: serde_impl::SerdeMeasurementBuffer::Borrowed(&self.buffer),
-                }),
-            };
-            // --- writing
-            let mut retry_state = RetryState::new(&self.settings.msg_retry);
-            let mut res = self.out_relay.write_message(&msg).await;
-            while let Err(e) = res {
-                if !retry_state.can_retry() {
-                    return Err(e);
-                }
-                log::error!("Sending measurements failed: {e:?} - retrying...");
-                retry_state.after_attempt().await;
-                match retry_action(&e) {
-                    RetryAction::Fail => return Err(e),
-                    RetryAction::RetryOp => res = self.out_relay.write_message(&msg).await,
-                    RetryAction::Reconnect => {
-                        res = async {
-                            self.out_relay = connect_to_server(
-                                &self.settings.server_address,
-                                &self.settings.client_name,
-                                &self.alumet.metrics_reader,
-                            )
-                            .await?;
-                            self.out_relay.write_message(&msg).await
-                        }
-                        .await;
-                    }
-                }
-            }
-            // ---
-            self.buffer.clear();
-            if size_limit_reached {
-                self.buffer.merge(&mut measurements);
+            self.send_buffered().await?;
+            self.append(measurements);
+        } else {
+            self.append(measurements);
+            if timeout_expired {
+                self.buffer_last_send = now;
+                self.send_buffered().await?;
             }
         }
         Ok(())
+    }
+
+    /// Sends the measurements buffered so far in a single message containing one segment
+    /// per producer source, and empties the buffers.
+    async fn send_buffered(&mut self) -> Result<(), protocol::Error> {
+        let msg = protocol::MessageBody {
+            sender: self.settings.client_name.clone(),
+            content: protocol::MessageEnum::SendMeasurements(protocol::SendMeasurements {
+                segments: self
+                    .buffers
+                    .iter()
+                    .map(|(tag, buf)| serde_impl::SerdeSegment {
+                        tag: tag.as_ref().map(serde_impl::SerdeSourceTag::from),
+                        points: serde_impl::SerdeMeasurementBuffer::Borrowed(buf),
+                    })
+                    .collect(),
+            }),
+        };
+        // --- writing
+        let mut retry_state = RetryState::new(&self.settings.msg_retry);
+        let mut res = self.out_relay.write_message(&msg).await;
+        while let Err(e) = res {
+            if !retry_state.can_retry() {
+                return Err(e);
+            }
+            log::error!("Sending measurements failed: {e:?} - retrying...");
+            retry_state.after_attempt().await;
+            match retry_action(&e) {
+                RetryAction::Fail => return Err(e),
+                RetryAction::RetryOp => res = self.out_relay.write_message(&msg).await,
+                RetryAction::Reconnect => {
+                    res = async {
+                        self.out_relay = connect_to_server(
+                            &self.settings.server_address,
+                            &self.settings.client_name,
+                            &self.alumet.metrics_reader,
+                        )
+                        .await?;
+                        self.out_relay.write_message(&msg).await
+                    }
+                    .await;
+                }
+            }
+        }
+        // ---
+        self.buffers.clear();
+        Ok(())
+    }
+
+    /// Adds `measurements` to the buffer of its producer source,
+    /// creating a new buffer for that source if none is waiting.
+    fn append(&mut self, mut measurements: MeasurementBuffer) {
+        if measurements.is_empty() {
+            return;
+        }
+        let producer = measurements.producer.clone();
+        match self.buffers.iter_mut().find(|(tag, _)| tag.as_ref() == producer.as_ref()) {
+            Some((_, buf)) => buf.merge(&mut measurements),
+            None => {
+                let mut buf = MeasurementBuffer::with_capacity(self.settings.buffer.initial_capacity);
+                buf.merge(&mut measurements);
+                self.buffers.push((producer, buf));
+            }
+        }
     }
 
     /// Sends metric definitions via TCP.

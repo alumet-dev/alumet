@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::pipeline::naming::{PluginName, SourceName};
+use crate::pipeline::naming::SourceName;
 
 use super::control::{Reconfiguration, TaskState};
 use super::trigger::{ManualTrigger, Trigger};
@@ -163,23 +163,6 @@ impl SourceStates {
             None => None,
         }
     }
-
-    /// The current polling intervals of the managed sources of the given plugin, deduplicated.
-    /// Empty if no source of that plugin is known, or if none is polled at a regular interval.
-    pub fn poll_intervals(&self, plugin: &PluginName) -> Vec<Duration> {
-        let mut intervals = BTreeSet::new();
-        let sources = self.inner.lock().unwrap();
-        for config in sources
-            .iter()
-            .filter(|(name, _)| name.plugin() == plugin.0)
-            .map(|(_, config)| config)
-        {
-            if let Some(interval) = *config.poll_interval.lock().unwrap() {
-                intervals.insert(interval);
-            }
-        }
-        intervals.into_iter().collect()
-    }
 }
 
 #[cfg(test)]
@@ -187,7 +170,7 @@ mod tests {
     use std::time::Duration;
 
     use crate::pipeline::elements::source::control::{Reconfiguration, TaskState};
-    use crate::pipeline::naming::{PluginName, SourceName};
+    use crate::pipeline::naming::SourceName;
 
     use super::{SourceStates, new_managed};
     use crate::pipeline::elements::source::trigger::{Trigger, TriggerSpec};
@@ -208,15 +191,12 @@ mod tests {
         let states = SourceStates::default();
         let name = SourceName::from_str("my-plugin", "my-source");
         states.add_source(&name, config.clone());
-        let plugin = PluginName("my-plugin".to_owned());
-        assert_eq!(states.poll_intervals(&plugin), vec![Duration::from_secs(1)]);
         assert_eq!(states.poll_interval_of(&name), Some(Duration::from_secs(1)));
 
         // simulate a dynamic reconfiguration (e.g. socket-control 'control sources set-period 500ms')
         controller.reconfigure(&Reconfiguration::SetTrigger(TriggerSpec::at_interval(
             Duration::from_millis(500),
         )));
-        assert_eq!(states.poll_intervals(&plugin), vec![Duration::from_millis(500)]);
         assert_eq!(states.poll_interval_of(&name), Some(Duration::from_millis(500)));
     }
 }

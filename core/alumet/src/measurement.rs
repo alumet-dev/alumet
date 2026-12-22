@@ -413,13 +413,11 @@ impl From<&'static str> for AttributeValue {
     }
 }
 
-/// Attribute used to carry the poll interval (in milliseconds) of the source that
-/// produced a measurement, across boundaries that cannot access the pipeline state,
-/// e.g. when the relay plugin transfers measurements between two Alumet agents.
-/// It is stamped by the relay client and read by outputs (in priority to their
-/// own computation, see [`crate::pipeline::elements::output::OutputContext::poll_intervals_of`]).
-/// Points produced by a local source never carry this attribute, so its presence
-/// alone tells an output that the interval to use is the one in the point.
+/// Attribute used to expose the poll interval (in milliseconds) of the source that
+/// produced a measurement, e.g. by outputs such as prometheus-exporter or opentelemetry.
+/// A point that carries this attribute takes priority over the interval computed
+/// by outputs from the [`SourceTag`] of the buffer (see
+/// [`crate::pipeline::elements::output::OutputContext::poll_interval_for`]).
 pub const POLL_INTERVAL_ATTRIBUTE: &str = "alumet_poll_interval_ms";
 
 /// Identifies the source that produced a [`MeasurementBuffer`],
